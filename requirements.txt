@@ -5,5 +5,5 @@ matplotlib
 scipy
 music21
 verovio
-difflib
+soundfile
 librosa
