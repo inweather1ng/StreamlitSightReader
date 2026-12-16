@@ -1,3 +1,19 @@
+"""
+Sight Reading Tester 🎹
+
+
+
+There are 4 levels:
+  1. C major, single notes (easy)
+  2. G major, has the F# in the key signature
+  3. blocked chords (3 notes at once)
+  4. melodies + chords + accidentals (the hard one)
+
+If you score 80% or more you can move to the next level. At the end it tells you
+what level you got to.
+
+Run it with:  streamlit run sightreading.py
+"""
 import streamlit as st
 import matplotlib.pyplot as plt
 import json
@@ -28,14 +44,18 @@ def get_verovio_toolkit():
 
 
 def render_sheet_music(puzzle):
+    """Turns the ABC music text into an actual picture of sheet music (SVG) using Verovio."""
     tk = get_verovio_toolkit()
     tk.setOptions({"scale": 45, "adjustPageHeight": True, "pageWidth": 1000})
     tk.loadData(puzzle)
     return tk.renderToSVG(1)
 def addlines(components):
+    # just glues the lines of an ABC tune together so the exercises are easier to read below
     return "\n".join(components)
 
 
+# settings on the side. you shouldn't really need to touch these unless the app
+# keeps missing notes (move chord sensitivity down) or adds random notes (move it up)
 with st.sidebar:
     hold_length = st.slider(
         label="How long to hold for", min_value=256, max_value=4096, step=256, value=1024
@@ -50,6 +70,12 @@ with st.sidebar:
         help="Lower = picks up softer notes in chords; Higher = ignores background noise/overtones.",
     )    
 
+# All the exercises. They're written in ABC notation which is a way to type music as text:
+#   K:C = key of C,  M:4/4 = time signature,  L:1/4 = a plain letter is a quarter note
+#   C D E = middle C, D, E     c d e = one octave higher     C, = one octave lower
+#   ^ = sharp   _ = flat   = = natural   [CEG] = chord   C2 = twice as long   C/ = half as long
+# IMPORTANT: always write the sharp/flat/natural on every note that needs it, because the
+# answer key (music21) doesn't carry accidentals through the bar like a real musician would
 LEVELS = {
     1: {
         "title": "Level 1: Basic C Major Traversal",
@@ -167,6 +193,7 @@ LEVELS = {
 
 
 def format_event(event):
+    """Makes notes readable, like [60, 64, 67] -> "C4+E4+G4"."""
     return "+".join(librosa.midi_to_note(m) for m in event)
 
 
@@ -174,6 +201,8 @@ def format_event(event):
 
 
 def get_expected(puzzle):
+    """The answer key: reads the exercise and lists the notes you're supposed to play, in order.
+    Each item is a list of MIDI numbers (middle C = 60). A chord is just a list with 3 numbers."""
     score = music21.converter.parse(puzzle, format="abc")
     expected_midi = []
     for el in score.flatten().notes:
@@ -185,6 +214,21 @@ def get_expected(puzzle):
 
 
 def extract_played_midi(audio, hold_length=1024, chord_threshold=0.25, expected_pitches=None):
+    """The hard part: listens to your recording and figures out which notes you played.
+
+    How it works (roughly):
+      1. find every spot where a new key was hit (an "onset")
+      2. look at the sound right after each hit and see which pitches are in it
+      3. a piano note isn't just one pitch, it also rings at higher "overtones"
+         (an octave up, an octave + a fifth up, etc). So if you play C4 the mic also hears
+         some C5 and G5. We compare against templates of what a real note sounds like so
+         the overtones don't get counted as extra notes you didn't play
+      4. ignore notes that are just still ringing from before
+
+    expected_pitches = the notes in the exercise. Those get a little extra slack, because
+    the top note of a chord is usually your pinky and it's quieter.
+    Took forever to get chords working lol.
+    """
     audio.seek(0)
     y, sr = librosa.load(io.BytesIO(audio.read()), sr=22050)
     y, _ = librosa.effects.trim(y, top_db=25)
@@ -203,11 +247,11 @@ def extract_played_midi(audio, hold_length=1024, chord_threshold=0.25, expected_
     onset_samples = librosa.frames_to_samples(onset_frames)
 
     # merge slightly rolled chord strikes together
-    min_chord_gap = int(0.12 * sr)
-    merged_onsets = []
+    min_cord_gap = int(0.12 * sr)
+    merged_onests = []
     for s in onset_samples:
-        if not merged_onsets or (s - merged_onsets[-1]) >= min_chord_gap:
-            merged_onsets.append(int(s))
+        if not merged_onests or (s - merged_onests[-1]) >= min_cord_gap:
+            merged_onests.append(int(s))
 
     base_midi = 36
     n_notes = 60
@@ -222,6 +266,7 @@ def extract_played_midi(audio, hold_length=1024, chord_threshold=0.25, expected_
         i_hi = int(np.searchsorted(freqs, f_center * (2.0 ** (0.35 / 12.0))))
         bin_ranges.append((i_lo, i_hi))
 
+    # how loud each piano key's pitch is in a little slice of audio
     def fft_semitone_energy(seg):
         if len(seg) < 64:
             return np.zeros(n_obs)
@@ -261,9 +306,9 @@ def extract_played_midi(audio, hold_length=1024, chord_threshold=0.25, expected_
             act[m] += wt
         return act
 
-    events_data = []
-    for i, start in enumerate(merged_onsets):
-        end = merged_onsets[i + 1] if i + 1 < len(merged_onsets) else len(y)
+    evnts_data = []
+    for i, start in enumerate(merged_onests):
+        end = merged_onests[i + 1] if i + 1 < len(merged_onests) else len(y)
         if (end - start) < hold_length:
             continue
 
@@ -280,18 +325,18 @@ def extract_played_midi(audio, hold_length=1024, chord_threshold=0.25, expected_
         pre_v = fft_semitone_energy(y[pre_start:pre_end]) if (pre_end - pre_start) >= int(0.050 * sr) else np.zeros(n_obs)
 
         max_jump = float(np.max(np.maximum(0.0, post_v - pre_v)))
-        events_data.append((post_v, pre_v, seg_rms, max_jump))
+        evnts_data.append((post_v, pre_v, seg_rms, max_jump))
 
-    if not events_data:
+    if not evnts_data:
         return []
 
-    max_rms = max(d[2] for d in events_data)
-    global_max_jump = max(d[3] for d in events_data)
+    max_rms = max(d[2] for d in evnts_data)
+    global_max_jump = max(d[3] for d in evnts_data)
     if max_rms == 0 or global_max_jump == 0:
         return []
 
     detected_midi = []
-    for post_v, pre_v, seg_rms, max_jump in events_data:
+    for post_v, pre_v, seg_rms, max_jump in evnts_data:
         # skip quiet clicks or echoes (high notes come through phone/laptop mics much
         # quieter than mid ones, so keep this loose)
         if seg_rms < 0.06 * max_rms or max_jump < 0.06 * global_max_jump:
@@ -317,15 +362,15 @@ def extract_played_midi(audio, hold_length=1024, chord_threshold=0.25, expected_
             continue
         act_norm = note_act / np.max(note_act)
 
-        candidates = [
+        canidates = [
             (act_norm[m], m) for m in range(n_notes)
             if act_norm[m] >= (0.4 * chord_threshold if base_midi + m in expected else chord_threshold)
         ]
 
         # filter leftover octaves / fifths
-        candidates.sort(key=lambda x: x[1])
+        canidates.sort(key=lambda x: x[1])
         kept = []
-        for amp, m in candidates:
+        for amp, m in canidates:
             is_ov = any(
                 ((m - pm) == 12 and amp < 1.15 * pamp)
                 or ((m - pm) in (19, 24) and amp < 0.85 * pamp)
@@ -344,7 +389,13 @@ def extract_played_midi(audio, hold_length=1024, chord_threshold=0.25, expected_
 
 
 def diagnose_performance(expected_midi, played_midi):
-    """Aligns expected vs. played MIDI events and categorizes errors."""
+    """Compares what you were supposed to play with what you actually played.
+
+    Uses difflib (like a spell checker for lists) to line the two up, so if you skip a note
+    it doesn't mark everything after it wrong. Then it sorts mistakes into types:
+    chord (missed a note in a chord), octave (right note, wrong C), accidentals (off by
+    one half step, so probably forgot a sharp/flat).
+    """
     exp_tuples = [tuple(e) for e in expected_midi]
     play_tuples = [tuple(p) for p in played_midi]
 
@@ -424,6 +475,9 @@ def diagnose_performance(expected_midi, played_midi):
     }
 
 
+# Streamlit reruns the whole file every time you click something, so anything we need to
+# remember (what level you're on, your scores) goes in session_state.
+# It also picks a random exercise for each level so the test isn't the same every time.
 if "diag_step" not in st.session_state:
     st.session_state.diag_step = 1
     st.session_state.diag_results = {}
