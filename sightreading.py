@@ -272,7 +272,9 @@ def extract_played_midi(audio, hold_length=1024, chord_threshold=0.25, expected_
         post_v = fft_semitone_energy(seg)
         seg_rms = float(np.sqrt(np.mean(seg ** 2))) if len(seg) > 0 else 0.0
 
-        pre_end = max(0, start - int(0.015 * sr))
+        # onset_detect reports the peak of the attack, which lands ~50ms after the key
+        # actually goes down, so look back far enough to really be before the note
+        pre_end = max(0, start - int(0.070 * sr))
         pre_start = max(0, pre_end - int(0.120 * sr))
         pre_v = fft_semitone_energy(y[pre_start:pre_end]) if (pre_end - pre_start) >= int(0.050 * sr) else np.zeros(n_obs)
 
@@ -289,8 +291,9 @@ def extract_played_midi(audio, hold_length=1024, chord_threshold=0.25, expected_
 
     detected_midi = []
     for post_v, pre_v, seg_rms, max_jump in events_data:
-        # skip quiet clicks or echoes
-        if seg_rms < 0.20 * max_rms or max_jump < 0.22 * global_max_jump:
+        # skip quiet clicks or echoes (high notes come through phone/laptop mics much
+        # quieter than mid ones, so keep this loose)
+        if seg_rms < 0.06 * max_rms or max_jump < 0.06 * global_max_jump:
             continue
         if np.max(post_v) == 0:
             continue
