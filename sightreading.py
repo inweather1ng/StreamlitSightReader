@@ -138,7 +138,7 @@ LEVELS = {
                 "M:4/4",
                 "L:1/4",
                 "K:C",
-                "C/B,/ A,/B,/ C A, | [E^GB]/ [E^GB]/ [E^GB]/ [E^GB]/ [^CG^E]/ [^CG^E]/ [^CG^E]/ [^CG^E]/ |]",
+                "C/B,/ A,/B,/ C A, | [E^GB]/ [E^GB]/ [E^GB]/ [E^GB]/ [^C^E^G]/ [^C^E^G]/ [^C^E^G]/ [^C^E^G]/ |]",
             ]),
             addlines([
                 "X:1",
@@ -159,7 +159,7 @@ LEVELS = {
                 "M:4/4",
                 "L:1/4",
                 "K:C",
-                "E/_E/ D/_D/ C E | [F_Ac]/ [FAc]/ [G=Bd]/ [GBd]/ [CEG]2 |]",
+                "E/_E/ D/_D/ C =E | [F_Ac]/ [F=Ac]/ [G=Bd]/ [GBd]/ [CEG]2 |]",
             ]),
         ],
     },
@@ -240,6 +240,7 @@ def extract_played_midi(audio, hold_length=1024, chord_threshold=0.25, expected_
         [1.0, 0.85, 0.60, 0.38, 0.25, 0.16],
         [0.75, 1.0, 0.78, 0.50, 0.34, 0.22],
         [0.40, 1.0, 0.80, 0.52, 0.35, 0.22],
+        [0.45, 1.0, 0.35, 0.18, 0.10, 0.05],
     ]
     def note_activations(v, allowed):
         # only notes in `allowed` get template columns
