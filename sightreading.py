@@ -218,7 +218,7 @@ def extract_played_midi(audio, hold_length=1024, chord_threshold=0.40):
         filtered_peaks = []
         for p in peaks:
             is_overtone = any(
-                (p - lower) in (12, 24)
+                (p - lower) in (12,19, 24)
                 and spectrum_norm[p] < 0.75 * spectrum_norm[lower]
                 for lower in filtered_peaks
             )
