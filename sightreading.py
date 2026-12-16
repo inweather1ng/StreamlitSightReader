@@ -39,14 +39,15 @@ with st.sidebar:
     hold_length = st.slider(
         label="How long to hold for", min_value=256, max_value=4096, step=256, value=1024
     )
+    
     chord_threshold = st.slider(
         "Chord Sensitivity Threshold",
-        min_value=0.20,
-        max_value=0.80,
-        value=0.45,
+        min_value=0.10,
+        max_value=0.60,
+        value=0.25,
         step=0.05,
         help="Lower = picks up softer notes in chords; Higher = ignores background noise/overtones.",
-    )
+    )    
 
 LEVELS = {
     1: {
@@ -182,7 +183,7 @@ def get_expected(puzzle):
     return expected_midi
 
 
-def extract_played_midi(audio, hold_length=1024, chord_threshold=0.45):
+def extract_played_midi(audio, hold_length=1024, chord_threshold=0.25):
     audio.seek(0)
     y, sr = librosa.load(io.BytesIO(audio.read()), sr=22050)
     y, _ = librosa.effects.trim(y, top_db=25)
@@ -190,62 +191,103 @@ def extract_played_midi(audio, hold_length=1024, chord_threshold=0.45):
     if len(y) == 0:
         return []
 
-    onset_frames = librosa.onset.onset_detect(y=y, sr=sr, backtrack=True)
+    # 1. Detect onsets on raw audio (keeps sharp hammer attack), without backtracking into previous chord
+    onset_frames = librosa.onset.onset_detect(y=y, sr=sr, backtrack=False, delta=0.05)
     onset_samples = librosa.frames_to_samples(onset_frames)
+
+    # Merge micro-rolled chord strikes within 80ms into a single chord event
+    min_chord_gap = int(0.08 * sr)
+    merged_onsets = []
+    for s in onset_samples:
+        if not merged_onsets or (s - merged_onsets[-1]) >= min_chord_gap:
+            merged_onsets.append(int(s))
+
+    # 2. Separate harmonic content so percussive piano hammer thumps don't distort pitch
+    y_harm = librosa.effects.harmonic(y, margin=3.0)
 
     fmin = librosa.note_to_hz("C2")
     base_midi = int(librosa.hz_to_midi(fmin))
-    n_bins = 60
+    n_semi = 60
+    bpo = 36  # 3 bins per semitone: sharp resolution for close chords like [C, D, F]
+
+    score_harmonics = [(0, 1.0), (12, 0.55), (19, 0.35), (24, 0.25), (28, 0.15)]
+    sub_harmonics = [(0, 1.0), (12, 0.95), (19, 0.75), (24, 0.55), (28, 0.40), (31, 0.30)]
+
     detected_midi = []
 
-    for i in range(len(onset_samples)):
-        start = onset_samples[i]
-        end = onset_samples[i + 1] if i + 1 < len(onset_samples) else len(y)
-        segment = y[start:end]
-        if len(segment) < hold_length:
+    for i in range(len(merged_onsets)):
+        start = merged_onsets[i]
+        end = merged_onsets[i + 1] if i + 1 < len(merged_onsets) else len(y_harm)
+        if (end - start) < hold_length:
             continue
 
-        # Focus on the initial hammer attack (~160ms) before sustain overtones ring out
-        attack_segment = segment[: min(len(segment), 3500)]
+        # Skip initial ~35ms percussive hammer transient; use up to ~320ms steady harmonic sustain
+        win_start = start + min(int(0.035 * sr), (end - start) // 4)
+        win_end = min(end, win_start + int(0.320 * sr))
+        segment = y_harm[win_start:win_end] if (win_end - win_start) >= 512 else y_harm[start:end]
 
         C = np.abs(
-            librosa.cqt(attack_segment, sr=sr, fmin=fmin, n_bins=n_bins, bins_per_octave=12)
+            librosa.cqt(segment, sr=sr, fmin=fmin, n_bins=n_semi * (bpo // 12), bins_per_octave=bpo)
         )
-        spectrum = np.mean(C, axis=1)
+        spec36 = np.median(C, axis=1)
 
-        if np.max(spectrum) == 0:
+        # Collapse disjoint 3-bin windows ([-33¢, 0¢, +33¢]) into 60 semitone bins
+        semi = np.array([
+            np.max(spec36[max(0, 3 * k - 1): min(len(spec36), 3 * k + 2)])
+            for k in range(n_semi)
+        ])
+
+        if np.max(semi) == 0:
             continue
 
-        spectrum_norm = spectrum / np.max(spectrum)
-        peaks, _ = scipy.signal.find_peaks(
-            spectrum_norm,
-            height=chord_threshold,
-            prominence=0.15,
-            distance=2,
-        )
+        residual = semi / np.max(semi)
+        notes_in_event = []
 
-        # Suppress weak octave overtones (+12, +24 semitones)
-        filtered_peaks = []
-        for p in peaks:
-            is_overtone = any(
-                (p - lower) in (12, 24)
-                and spectrum_norm[p] < 0.65 * spectrum_norm[lower]
-                for lower in filtered_peaks
-            )
-            if not is_overtone:
-                filtered_peaks.append(p)
+        # 3. Iterative harmonic-supported fundamental picking + overtone subtraction
+        for _ in range(3):
+            scores = np.zeros(n_semi)
+            for m in range(n_semi):
+                left = residual[m - 1] if m > 0 else 0.0
+                right = residual[m + 1] if m < n_semi - 1 else 0.0
+                if residual[m] < chord_threshold or residual[m] < left or residual[m] < right:
+                    continue
+                scores[m] = sum(
+                    w * residual[m + off]
+                    for off, w in score_harmonics
+                    if m + off < n_semi
+                )
 
-        # Cap at 3 notes max since all levels use single notes or 3-note triads
-        if len(filtered_peaks) > 3:
-            filtered_peaks = sorted(
-                filtered_peaks, key=lambda p: spectrum_norm[p], reverse=True
-            )[:3]
-            filtered_peaks = sorted(filtered_peaks)
+            best = int(np.argmax(scores))
+            if scores[best] <= 0:
+                break
 
-        notes_in_event = sorted([base_midi + int(p) for p in filtered_peaks])
+            # Bass mic roll-off guard: if the octave below has a real fundamental peak, pick the true fundamental
+            if best >= 12 and residual[best - 12] >= max(0.18, 0.55 * chord_threshold):
+                sub = best - 12
+                sub_left = residual[sub - 1] if sub > 0 else 0.0
+                sub_right = residual[sub + 1] if sub < n_semi - 1 else 0.0
+                if residual[sub] >= sub_left and residual[sub] >= sub_right and (base_midi + sub) not in notes_in_event:
+                    best = sub
+
+            notes_in_event.append(base_midi + best)
+
+            # Subtract this note and its harmonic overtone series (+12, +19, +24, +28, +31)
+            ref_amp = residual[best]
+            if best < 24 and best + 12 < n_semi:  # below C4, account for mic bass attenuation
+                ref_amp = max(ref_amp, 0.9 * residual[best + 12])
+
+            for off, w in sub_harmonics:
+                idx = best + off
+                if idx < n_semi:
+                    residual[idx] = max(0.0, residual[idx] - w * ref_amp)
+                    if off == 0:
+                        if idx - 1 >= 0:
+                            residual[idx - 1] = max(0.0, residual[idx - 1] - 0.5 * ref_amp)
+                        if idx + 1 < n_semi:
+                            residual[idx + 1] = max(0.0, residual[idx + 1] - 0.5 * ref_amp)
 
         if notes_in_event:
-            detected_midi.append(notes_in_event)
+            detected_midi.append(sorted(notes_in_event))
 
     return detected_midi
 
