@@ -319,7 +319,7 @@ if current_level <= len(LEVELS):
     exercise = LEVELS[current_level]["exercises"][st.session_state.selected_exercises[current_level]]
     st.header(f"For this exercise {LEVELS[current_level]['title']}")
     st.caption(LEVELS[current_level]["description"])
-    st.iframe(render_sheet_music(exercise), width=500, height=300, scrolling=True)
+    st.iframe(render_sheet_music(exercise), width=500, height=300, )
     audio_inp = st.audio_input("Start recording here", key=f"recording_{current_level}")
 
     if not audio_inp:
