@@ -241,25 +241,24 @@ def extract_played_midi(audio, hold_length=1024, chord_threshold=0.25):
         [0.75, 1.0, 0.78, 0.50, 0.34, 0.22],
         [0.40, 1.0, 0.80, 0.52, 0.35, 0.22],
     ]
-    W_cols = []
-    for profile in profiles:
-        W_p = np.zeros((n_obs, n_notes))
-        for m in range(n_notes):
-            for off, w in zip(harm_offsets, profile):
-                if m + off < n_obs:
-                    W_p[m + off, m] = w
-            col_norm = np.linalg.norm(W_p[:, m])
-            if col_norm > 0:
-                W_p[:, m] /= col_norm
-        W_cols.append(W_p)
-    W_multi = np.hstack(W_cols)
-    n_profiles = len(profiles)
-
-    def nnls_activate(v):
-        if np.max(v) == 0:
-            return np.zeros(n_notes)
-        weights, _ = scipy.optimize.nnls(W_multi, v)
-        return sum(weights[p * n_notes : (p + 1) * n_notes] for p in range(n_profiles))
+    def note_activations(v, allowed):
+        # only notes in `allowed` get template columns
+        cols, owners = [], []
+        for m in allowed:
+            for profile in profiles:
+                col = np.zeros(n_obs)
+                for off, w in zip(harm_offsets, profile):
+                    if m + off < n_obs:
+                        col[m + off] = w
+                cols.append(col / np.linalg.norm(col))
+                owners.append(m)
+        act = np.zeros(n_notes)
+        if not cols:
+            return act
+        weights, _ = scipy.optimize.nnls(np.array(cols).T, v)
+        for wt, m in zip(weights, owners):
+            act[m] += wt
+        return act
 
     events_data = []
     for i, start in enumerate(merged_onsets):
@@ -277,41 +276,40 @@ def extract_played_midi(audio, hold_length=1024, chord_threshold=0.25):
         pre_start = max(0, pre_end - int(0.120 * sr))
         pre_v = fft_semitone_energy(y[pre_start:pre_end]) if (pre_end - pre_start) >= int(0.050 * sr) else np.zeros(n_obs)
 
-        act_post = nnls_activate(post_v)
-        act_pre = nnls_activate(pre_v)
-        max_jump = float(np.max(np.maximum(0.0, act_post - act_pre)))
-        events_data.append((post_v, act_post, act_pre, seg_rms, max_jump))
+        max_jump = float(np.max(np.maximum(0.0, post_v - pre_v)))
+        events_data.append((post_v, pre_v, seg_rms, max_jump))
 
     if not events_data:
         return []
 
-    max_rms = max(d[3] for d in events_data)
-    global_max_jump = max(d[4] for d in events_data)
+    max_rms = max(d[2] for d in events_data)
+    global_max_jump = max(d[3] for d in events_data)
     if max_rms == 0 or global_max_jump == 0:
         return []
 
     detected_midi = []
-    for post_v, act_post, act_pre, seg_rms, max_jump in events_data:
+    for post_v, pre_v, seg_rms, max_jump in events_data:
         # skip quiet clicks or echoes
         if seg_rms < 0.20 * max_rms or max_jump < 0.22 * global_max_jump:
             continue
+        if np.max(post_v) == 0:
+            continue
+        v_norm = post_v / np.max(post_v)
 
-        # drop notes still ringing out from the last beat
-        note_act = np.where(act_post < 0.78 * act_pre, 0.0, act_post)
+        # a note has to have its own fundamental and actually get louder at this onset
+        # (stops a phantom note an octave down from eating the top/middle notes,
+        #  and stops notes still ringing from the last chord)
+        allowed = [
+            m for m in range(n_notes)
+            if v_norm[m] >= (0.04 if base_midi + m < 55 else 0.08)
+            and post_v[m] >= 1.15 * pre_v[m]
+        ]
+        note_act = note_activations(v_norm, allowed)
         if np.max(note_act) == 0:
             continue
         act_norm = note_act / np.max(note_act)
-        v_norm = post_v / (np.max(post_v) + 1e-12)
 
-        candidates = []
-        for m in range(n_notes):
-            if act_norm[m] < chord_threshold:
-                continue
-            if (m > 0 and act_norm[m] < act_norm[m - 1]) or (m < n_notes - 1 and act_norm[m] < act_norm[m + 1]):
-                continue
-            if v_norm[m] < 0.08:
-                continue
-            candidates.append((act_norm[m], m))
+        candidates = [(act_norm[m], m) for m in range(n_notes) if act_norm[m] >= chord_threshold]
 
         # filter leftover octaves / fifths
         candidates.sort(key=lambda x: x[1])
