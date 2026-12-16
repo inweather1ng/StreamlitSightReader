@@ -9,6 +9,7 @@ import streamlit.components.v1 as components
 import music21
 import difflib
 import scipy
+import scipy.optimize
 import random
 
 st.set_page_config("Interactive sight reader app, test your prowess", page_icon="🎹")
@@ -191,103 +192,144 @@ def extract_played_midi(audio, hold_length=1024, chord_threshold=0.25):
     if len(y) == 0:
         return []
 
-    # 1. Detect onsets on raw audio (keeps sharp hammer attack), without backtracking into previous chord
-    onset_frames = librosa.onset.onset_detect(y=y, sr=sr, backtrack=False, delta=0.05)
+    # higher delta/wait helps ignore key release clicks
+    onset_frames = librosa.onset.onset_detect(
+        y=y,
+        sr=sr,
+        backtrack=False,
+        delta=0.14,
+        wait=6,
+    )
     onset_samples = librosa.frames_to_samples(onset_frames)
 
-    # Merge micro-rolled chord strikes within 80ms into a single chord event
-    min_chord_gap = int(0.08 * sr)
+    # merge slightly rolled chord strikes together
+    min_chord_gap = int(0.12 * sr)
     merged_onsets = []
     for s in onset_samples:
         if not merged_onsets or (s - merged_onsets[-1]) >= min_chord_gap:
             merged_onsets.append(int(s))
 
-    # 2. Separate harmonic content so percussive piano hammer thumps don't distort pitch
-    y_harm = librosa.effects.harmonic(y, margin=3.0)
+    base_midi = 36
+    n_notes = 60
+    n_obs = 84
+    n_fft = 16384
+    freqs = np.fft.rfftfreq(n_fft, d=1.0 / sr)
 
-    fmin = librosa.note_to_hz("C2")
-    base_midi = int(librosa.hz_to_midi(fmin))
-    n_semi = 60
-    bpo = 36  # 3 bins per semitone: sharp resolution for close chords like [C, D, F]
+    bin_ranges = []
+    for k in range(n_obs):
+        f_center = librosa.midi_to_hz(base_midi + k)
+        i_lo = int(np.searchsorted(freqs, f_center * (2.0 ** (-0.35 / 12.0))))
+        i_hi = int(np.searchsorted(freqs, f_center * (2.0 ** (0.35 / 12.0))))
+        bin_ranges.append((i_lo, i_hi))
 
-    score_harmonics = [(0, 1.0), (12, 0.55), (19, 0.35), (24, 0.25), (28, 0.15)]
-    sub_harmonics = [(0, 1.0), (12, 0.95), (19, 0.75), (24, 0.55), (28, 0.40), (31, 0.30)]
+    def fft_semitone_energy(seg):
+        if len(seg) < 64:
+            return np.zeros(n_obs)
+        win = np.hanning(len(seg))
+        spec = np.abs(np.fft.rfft(seg * win, n=n_fft)) / (np.sum(win) + 1e-12)
+        semi = np.zeros(n_obs)
+        for k, (i_lo, i_hi) in enumerate(bin_ranges):
+            if i_hi > i_lo:
+                semi[k] = np.max(spec[i_lo:i_hi])
+        return semi
 
-    detected_midi = []
+    # harmonic templates for different piano/mic brightness
+    harm_offsets = [0, 12, 19, 24, 28, 31]
+    profiles = [
+        [1.0, 0.35, 0.18, 0.08, 0.04, 0.02],
+        [1.0, 0.85, 0.60, 0.38, 0.25, 0.16],
+        [0.75, 1.0, 0.78, 0.50, 0.34, 0.22],
+        [0.40, 1.0, 0.80, 0.52, 0.35, 0.22],
+    ]
+    W_cols = []
+    for profile in profiles:
+        W_p = np.zeros((n_obs, n_notes))
+        for m in range(n_notes):
+            for off, w in zip(harm_offsets, profile):
+                if m + off < n_obs:
+                    W_p[m + off, m] = w
+            col_norm = np.linalg.norm(W_p[:, m])
+            if col_norm > 0:
+                W_p[:, m] /= col_norm
+        W_cols.append(W_p)
+    W_multi = np.hstack(W_cols)
+    n_profiles = len(profiles)
 
-    for i in range(len(merged_onsets)):
-        start = merged_onsets[i]
-        end = merged_onsets[i + 1] if i + 1 < len(merged_onsets) else len(y_harm)
+    def nnls_activate(v):
+        if np.max(v) == 0:
+            return np.zeros(n_notes)
+        weights, _ = scipy.optimize.nnls(W_multi, v)
+        return sum(weights[p * n_notes : (p + 1) * n_notes] for p in range(n_profiles))
+
+    events_data = []
+    for i, start in enumerate(merged_onsets):
+        end = merged_onsets[i + 1] if i + 1 < len(merged_onsets) else len(y)
         if (end - start) < hold_length:
             continue
 
-        # Skip initial ~35ms percussive hammer transient; use up to ~320ms steady harmonic sustain
-        win_start = start + min(int(0.035 * sr), (end - start) // 4)
-        win_end = min(end, win_start + int(0.320 * sr))
-        segment = y_harm[win_start:win_end] if (win_end - win_start) >= 512 else y_harm[start:end]
+        ws = start + min(int(0.025 * sr), (end - start) // 5)
+        we = min(end, ws + int(0.180 * sr))
+        seg = y[ws:we] if (we - ws) >= 256 else y[start:end]
+        post_v = fft_semitone_energy(seg)
+        seg_rms = float(np.sqrt(np.mean(seg ** 2))) if len(seg) > 0 else 0.0
 
-        C = np.abs(
-            librosa.cqt(segment, sr=sr, fmin=fmin, n_bins=n_semi * (bpo // 12), bins_per_octave=bpo)
-        )
-        spec36 = np.median(C, axis=1)
+        pre_end = max(0, start - int(0.015 * sr))
+        pre_start = max(0, pre_end - int(0.120 * sr))
+        pre_v = fft_semitone_energy(y[pre_start:pre_end]) if (pre_end - pre_start) >= int(0.050 * sr) else np.zeros(n_obs)
 
-        # Collapse disjoint 3-bin windows ([-33¢, 0¢, +33¢]) into 60 semitone bins
-        semi = np.array([
-            np.max(spec36[max(0, 3 * k - 1): min(len(spec36), 3 * k + 2)])
-            for k in range(n_semi)
-        ])
+        act_post = nnls_activate(post_v)
+        act_pre = nnls_activate(pre_v)
+        max_jump = float(np.max(np.maximum(0.0, act_post - act_pre)))
+        events_data.append((post_v, act_post, act_pre, seg_rms, max_jump))
 
-        if np.max(semi) == 0:
+    if not events_data:
+        return []
+
+    max_rms = max(d[3] for d in events_data)
+    global_max_jump = max(d[4] for d in events_data)
+    if max_rms == 0 or global_max_jump == 0:
+        return []
+
+    detected_midi = []
+    for post_v, act_post, act_pre, seg_rms, max_jump in events_data:
+        # skip quiet clicks or echoes
+        if seg_rms < 0.20 * max_rms or max_jump < 0.22 * global_max_jump:
             continue
 
-        residual = semi / np.max(semi)
-        notes_in_event = []
+        # drop notes still ringing out from the last beat
+        note_act = np.where(act_post < 0.78 * act_pre, 0.0, act_post)
+        if np.max(note_act) == 0:
+            continue
+        act_norm = note_act / np.max(note_act)
+        v_norm = post_v / (np.max(post_v) + 1e-12)
 
-        # 3. Iterative harmonic-supported fundamental picking + overtone subtraction
-        for _ in range(3):
-            scores = np.zeros(n_semi)
-            for m in range(n_semi):
-                left = residual[m - 1] if m > 0 else 0.0
-                right = residual[m + 1] if m < n_semi - 1 else 0.0
-                if residual[m] < chord_threshold or residual[m] < left or residual[m] < right:
-                    continue
-                scores[m] = sum(
-                    w * residual[m + off]
-                    for off, w in score_harmonics
-                    if m + off < n_semi
-                )
+        candidates = []
+        for m in range(n_notes):
+            if act_norm[m] < chord_threshold:
+                continue
+            if (m > 0 and act_norm[m] < act_norm[m - 1]) or (m < n_notes - 1 and act_norm[m] < act_norm[m + 1]):
+                continue
+            if v_norm[m] < 0.08:
+                continue
+            candidates.append((act_norm[m], m))
 
-            best = int(np.argmax(scores))
-            if scores[best] <= 0:
-                break
+        # filter leftover octaves / fifths
+        candidates.sort(key=lambda x: x[1])
+        kept = []
+        for amp, m in candidates:
+            is_ov = any(
+                ((m - pm) == 12 and amp < 1.15 * pamp)
+                or ((m - pm) in (19, 24) and amp < 0.85 * pamp)
+                for pamp, pm in kept
+            )
+            if not is_ov:
+                kept.append((amp, m))
 
-            # Bass mic roll-off guard: if the octave below has a real fundamental peak, pick the true fundamental
-            if best >= 12 and residual[best - 12] >= max(0.18, 0.55 * chord_threshold):
-                sub = best - 12
-                sub_left = residual[sub - 1] if sub > 0 else 0.0
-                sub_right = residual[sub + 1] if sub < n_semi - 1 else 0.0
-                if residual[sub] >= sub_left and residual[sub] >= sub_right and (base_midi + sub) not in notes_in_event:
-                    best = sub
+        if len(kept) > 3:
+            kept = sorted(kept, key=lambda x: x[0], reverse=True)[:3]
 
-            notes_in_event.append(base_midi + best)
-
-            # Subtract this note and its harmonic overtone series (+12, +19, +24, +28, +31)
-            ref_amp = residual[best]
-            if best < 24 and best + 12 < n_semi:  # below C4, account for mic bass attenuation
-                ref_amp = max(ref_amp, 0.9 * residual[best + 12])
-
-            for off, w in sub_harmonics:
-                idx = best + off
-                if idx < n_semi:
-                    residual[idx] = max(0.0, residual[idx] - w * ref_amp)
-                    if off == 0:
-                        if idx - 1 >= 0:
-                            residual[idx - 1] = max(0.0, residual[idx - 1] - 0.5 * ref_amp)
-                        if idx + 1 < n_semi:
-                            residual[idx + 1] = max(0.0, residual[idx + 1] - 0.5 * ref_amp)
-
-        if notes_in_event:
-            detected_midi.append(sorted(notes_in_event))
+        if kept:
+            detected_midi.append(sorted([base_midi + m for _, m in kept]))
 
     return detected_midi
 
@@ -400,6 +442,9 @@ if current_level <= len(LEVELS):
         expected_midi = get_expected(exercise)
         scoredict = diagnose_performance(expected_midi, extracted)
         st.session_state.diag_results[current_level] = scoredict
+        with st.expander("🔍 Debug: Expected vs. Detected Notes"):
+            st.write(f"**Expected ({len(expected_midi)} events):** " + " | ".join(format_event(e) for e in expected_midi))
+            st.write(f"**Detected ({len(extracted)} events):** " + " | ".join(format_event(e) for e in extracted))
 
         if scoredict["accuracy"] == 100:
             st.success("great job, You aced it. Ready for next level!")
