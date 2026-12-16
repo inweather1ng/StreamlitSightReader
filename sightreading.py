@@ -184,7 +184,7 @@ def get_expected(puzzle):
     return expected_midi
 
 
-def extract_played_midi(audio, hold_length=1024, chord_threshold=0.25):
+def extract_played_midi(audio, hold_length=1024, chord_threshold=0.25, expected_pitches=None):
     audio.seek(0)
     y, sr = librosa.load(io.BytesIO(audio.read()), sr=22050)
     y, _ = librosa.effects.trim(y, top_db=25)
@@ -296,20 +296,27 @@ def extract_played_midi(audio, hold_length=1024, chord_threshold=0.25):
             continue
         v_norm = post_v / np.max(post_v)
 
+        # notes that are in this exercise get a bit more slack: the top note of a chord
+        # is often the soft pinky, and a note shared with the last chord was already ringing
+        expected = set(expected_pitches or [])
+
         # a note has to have its own fundamental and actually get louder at this onset
         # (stops a phantom note an octave down from eating the top/middle notes,
         #  and stops notes still ringing from the last chord)
         allowed = [
             m for m in range(n_notes)
             if v_norm[m] >= (0.04 if base_midi + m < 55 else 0.08)
-            and post_v[m] >= 1.15 * pre_v[m]
+            and post_v[m] >= (1.0 if base_midi + m in expected else 1.15) * pre_v[m]
         ]
         note_act = note_activations(v_norm, allowed)
         if np.max(note_act) == 0:
             continue
         act_norm = note_act / np.max(note_act)
 
-        candidates = [(act_norm[m], m) for m in range(n_notes) if act_norm[m] >= chord_threshold]
+        candidates = [
+            (act_norm[m], m) for m in range(n_notes)
+            if act_norm[m] >= (0.4 * chord_threshold if base_midi + m in expected else chord_threshold)
+        ]
 
         # filter leftover octaves / fifths
         candidates.sort(key=lambda x: x[1])
@@ -436,13 +443,20 @@ if current_level <= len(LEVELS):
     if not audio_inp:
         st.warning("No audio try again")
     else:
-        extracted = extract_played_midi(audio_inp, hold_length, chord_threshold)
         expected_midi = get_expected(exercise)
+        expected_pitches = {p for event in expected_midi for p in event}
+        extracted = extract_played_midi(audio_inp, hold_length, chord_threshold, expected_pitches)
         scoredict = diagnose_performance(expected_midi, extracted)
         st.session_state.diag_results[current_level] = scoredict
         with st.expander("🔍 Debug: Expected vs. Detected Notes"):
             st.write(f"**Expected ({len(expected_midi)} events):** " + " | ".join(format_event(e) for e in expected_midi))
             st.write(f"**Detected ({len(extracted)} events):** " + " | ".join(format_event(e) for e in extracted))
+            st.download_button(
+                "Download this recording",
+                data=audio_inp.getvalue(),
+                file_name=f"level{current_level}_recording.wav",
+                mime="audio/wav",
+            )
 
         if scoredict["accuracy"] == 100:
             st.success("great job, You aced it. Ready for next level!")
