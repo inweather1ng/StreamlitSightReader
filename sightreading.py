@@ -182,7 +182,7 @@ def get_expected(puzzle):
     return expected_midi
 
 
-def extract_played_midi(audio, hold_length=1024, chord_threshold=0.40):
+def extract_played_midi(audio, hold_length=1024, chord_threshold=0.45):
     audio.seek(0)
     y, sr = librosa.load(io.BytesIO(audio.read()), sr=22050)
     y, _ = librosa.effects.trim(y, top_db=25)
@@ -205,25 +205,42 @@ def extract_played_midi(audio, hold_length=1024, chord_threshold=0.40):
         if len(segment) < hold_length:
             continue
 
-        C = np.abs(librosa.cqt(segment, sr=sr, fmin=fmin, n_bins=n_bins, bins_per_octave=12))
+        # Focus on the initial hammer attack (~160ms) before sustain overtones ring out
+        attack_segment = segment[: min(len(segment), 3500)]
+
+        C = np.abs(
+            librosa.cqt(attack_segment, sr=sr, fmin=fmin, n_bins=n_bins, bins_per_octave=12)
+        )
         spectrum = np.mean(C, axis=1)
 
         if np.max(spectrum) == 0:
             continue
 
         spectrum_norm = spectrum / np.max(spectrum)
-        peaks, props = scipy.signal.find_peaks(spectrum_norm, height=chord_threshold, distance=2
+        peaks, _ = scipy.signal.find_peaks(
+            spectrum_norm,
+            height=chord_threshold,
+            prominence=0.15,
+            distance=2,
         )
-        
+
+        # Suppress weak octave overtones (+12, +24 semitones)
         filtered_peaks = []
         for p in peaks:
             is_overtone = any(
-                (p - lower) in (12,19, 24)
-                and spectrum_norm[p] < 0.75 * spectrum_norm[lower]
+                (p - lower) in (12, 24)
+                and spectrum_norm[p] < 0.65 * spectrum_norm[lower]
                 for lower in filtered_peaks
             )
             if not is_overtone:
                 filtered_peaks.append(p)
+
+        # Cap at 3 notes max since all levels use single notes or 3-note triads
+        if len(filtered_peaks) > 3:
+            filtered_peaks = sorted(
+                filtered_peaks, key=lambda p: spectrum_norm[p], reverse=True
+            )[:3]
+            filtered_peaks = sorted(filtered_peaks)
 
         notes_in_event = sorted([base_midi + int(p) for p in filtered_peaks])
 
