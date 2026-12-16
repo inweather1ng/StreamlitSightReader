@@ -13,7 +13,24 @@ import random
 
 st.set_page_config("Interactive sight reader app, test your prowess", page_icon="🎹")
 
+import os
 
+@st.cache_resource
+def get_verovio_toolkit():
+    tk = verovio.toolkit()
+    # Explicitly point Verovio to its bundled Bravura/Leipzig font directory
+    verovio_dir = os.path.dirname(verovio.__file__)
+    data_path = os.path.join(verovio_dir, "data")
+    if os.path.exists(data_path):
+        tk.setResourcePath(data_path)
+    return tk
+
+
+def render_sheet_music(puzzle):
+    tk = get_verovio_toolkit()
+    tk.setOptions({"scale": 45, "adjustPageHeight": True, "pageWidth": 1000})
+    tk.loadData(puzzle)
+    return tk.renderToSVG(1)
 def addlines(components):
     return "\n".join(components)
 
@@ -151,11 +168,7 @@ def format_event(event):
     return "+".join(librosa.midi_to_note(m) for m in event)
 
 
-def render_sheet_music(puzzle):
-    tk = verovio.toolkit()
-    tk.setOptions({"scale": 45, "adjustPageHeight": True, "pageWidth": 1000})
-    tk.loadData(puzzle)
-    return tk.renderToSVG(1)
+
 
 
 def get_expected(puzzle):
@@ -306,7 +319,7 @@ if current_level <= len(LEVELS):
     exercise = LEVELS[current_level]["exercises"][st.session_state.selected_exercises[current_level]]
     st.header(f"For this exercise {LEVELS[current_level]['title']}")
     st.caption(LEVELS[current_level]["description"])
-    components.html(render_sheet_music(exercise), width=500, height=300, scrolling=True)
+    st.iframe(render_sheet_music(exercise), width=500, height=300, scrolling=True)
     audio_inp = st.audio_input("Start recording here", key=f"recording_{current_level}")
 
     if not audio_inp:
