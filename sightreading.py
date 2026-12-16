@@ -182,7 +182,7 @@ def get_expected(puzzle):
     return expected_midi
 
 
-def extract_played_midi(audio, hold_length=1024, chord_threshold=0.45):
+def extract_played_midi(audio, hold_length=1024, chord_threshold=0.55):
     audio.seek(0)
     y, sr = librosa.load(io.BytesIO(audio.read()), sr=22050)
     y, _ = librosa.effects.trim(y, top_db=25)
@@ -212,8 +212,20 @@ def extract_played_midi(audio, hold_length=1024, chord_threshold=0.45):
             continue
 
         spectrum_norm = spectrum / np.max(spectrum)
-        peaks, _ = scipy.signal.find_peaks(spectrum_norm, height=chord_threshold, distance=1)
-        notes_in_event = sorted([base_midi + int(p) for p in peaks])
+        peaks, props = scipy.signal.find_peaks(spectrum_norm, height=chord_threshold, distance=2
+        )
+        
+        filtered_peaks = []
+        for p in peaks:
+            is_overtone = any(
+                (p - lower) in (12, 19, 24)
+                and spectrum_norm[p] < 0.75 * spectrum_norm[lower]
+                for lower in filtered_peaks
+            )
+            if not is_overtone:
+                filtered_peaks.append(p)
+
+        notes_in_event = sorted([base_midi + int(p) for p in filtered_peaks])
 
         if notes_in_event:
             detected_midi.append(notes_in_event)
