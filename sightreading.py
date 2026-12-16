@@ -28,7 +28,7 @@ import scipy
 import scipy.optimize
 import random
 
-st.set_page_config("Interactive sight reader app, test your prowess", page_icon="🎹",page_title="Sight Reading diagnostic test")
+st.set_page_config("Interactive sight reader app, test your prowess", page_icon="🎹")
 
 import os
 
