@@ -27,7 +27,7 @@ import difflib
 import scipy
 import scipy.optimize
 import random
-
+import time
 st.set_page_config("Interactive sight reader app, test your prowess", page_icon="🎹")
 
 import os
@@ -496,6 +496,11 @@ if current_level <= len(LEVELS):
     st.header(f"For this exercise {LEVELS[current_level]['title']}")
     st.caption(LEVELS[current_level]["description"])
     st.iframe(render_sheet_music(exercise), width=500, height=300, )
+    timer_key = f"timer_done_{current_level}_{st.session_state.selected_exercises[current_level]}"
+    if timer_key not in st.session_state:
+        st.session_state[timer_key]=False
+    if not st.session_state[timer_key]:
+      st.button
     audio_inp = st.audio_input("Start recording here", key=f"recording_{current_level}")
 
     if not audio_inp:
