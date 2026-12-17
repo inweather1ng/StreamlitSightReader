@@ -227,7 +227,7 @@ def extract_played_midi(audio, hold_length=1024, chord_threshold=0.25, expected_
 
     expected_pitches = the notes in the exercise. Those get a little extra slack, because
     the top note of a chord is usually your pinky and it's quieter.
-    Took forever to get chords working lol.
+    
     """
     audio.seek(0)
     y, sr = librosa.load(io.BytesIO(audio.read()), sr=22050)
