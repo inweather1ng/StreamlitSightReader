@@ -568,7 +568,7 @@ if current_level <= len(LEVELS):
         scoredict["timed_out"] = timed_out
         st.session_state.diag_results[current_level] = scoredict
 
-        with st.expander("🔍 Debug: Expected vs. Detected Notes"):
+        with st.expander("🔍 Expected vs. Detected Notes"):
             st.write(f"**Expected ({len(expected_midi)} events):** " + " | ".join(format_event(e) for e in expected_midi))
             st.write(f"**Detected ({len(extracted)} events):** " + " | ".join(format_event(e) for e in extracted))
             st.download_button(
