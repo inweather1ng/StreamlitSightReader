@@ -1,5 +1,7 @@
 """
 Sight Reading Tester 🎹
+App for Music students preparing for piano exams to see what level there are at
+It provides them with a diagnostic and practice puzzles
 
 
 
@@ -54,7 +56,7 @@ def addlines(components):
     return "\n".join(components)
 
 
-# settings on the side. you shouldn't really need to touch these unless the app
+# settings tuned when the app
 # keeps missing notes (move chord sensitivity down) or adds random notes (move it up)
 with st.sidebar:
     hold_length = st.slider(
@@ -74,7 +76,7 @@ with st.sidebar:
 #   K:C = key of C,  M:4/4 = time signature,  L:1/4 = a plain letter is a quarter note
 #   C D E = middle C, D, E     c d e = one octave higher     C, = one octave lower
 #   ^ = sharp   _ = flat   = = natural   [CEG] = chord   C2 = twice as long   C/ = half as long
-# IMPORTANT: always write the sharp/flat/natural on every note that needs it, because the
+#  write the sharp/flat/natural on every note that needs it, because the
 # answer key (music21) doesn't carry accidentals through the bar like a real musician would
 LEVELS = {
     1: {
@@ -192,12 +194,11 @@ LEVELS = {
 }
 
 
-ATTEMPT_LIMIT = 60  # 60 seconds allowed for each attempt
+ATTEMPT_LIMIT = 60  # 60 seconds allowed 
 
 
 @st.fragment(run_every=1)
 def show_attempt_timer(start_time, limit_seconds):
-    """Shows a live 60-second countdown bar while you record your attempt."""
     elapsed = time.time() - start_time
     remaining = max(0, int(limit_seconds - elapsed))
     progress = max(0.0, min(1.0, remaining / limit_seconds))
@@ -232,9 +233,8 @@ def get_expected(puzzle):
 
 
 def extract_played_midi(audio, hold_length=1024, chord_threshold=0.25, expected_pitches=None):
-    """The hard part: listens to your recording and figures out which notes you played.
+    """listens to your recording and figures out which notes you played.
 
-    How it works (roughly):
       1. find every spot where a new key was hit (an "onset")
       2. look at the sound right after each hit and see which pitches are in it
       3. a piano note isn't just one pitch, it also rings at higher "overtones"
@@ -243,7 +243,7 @@ def extract_played_midi(audio, hold_length=1024, chord_threshold=0.25, expected_
          the overtones don't get counted as extra notes you didn't play
       4. ignore notes that are just still ringing from before
 
-    expected_pitches = the notes in the exercise. Those get a little extra slack, because
+    expected_pitches = the notes in the exercise need be tuned, because
     the top note of a chord is usually your pinky and it's quieter.
     
     """
@@ -357,14 +357,14 @@ def extract_played_midi(audio, hold_length=1024, chord_threshold=0.25, expected_
     detected_midi = []
     for post_v, pre_v, seg_rms, max_jump in evnts_data:
         # skip quiet clicks or echoes (high notes come through phone/laptop mics much
-        # quieter than mid ones, so keep this loose)
+        # quieter than mid ones)
         if seg_rms < 0.06 * max_rms or max_jump < 0.06 * global_max_jump:
             continue
         if np.max(post_v) == 0:
             continue
         v_norm = post_v / np.max(post_v)
 
-        # notes that are in this exercise get a bit more slack: the top note of a chord
+        # notes that are in this exercise get a bit more room: the top note of a chord
         # is often the soft pinky, and a note shared with the last chord was already ringing
         expected = set(expected_pitches or [])
 
@@ -408,9 +408,9 @@ def extract_played_midi(audio, hold_length=1024, chord_threshold=0.25, expected_
 
 
 def diagnose_performance(expected_midi, played_midi):
-    """Compares what you were supposed to play with what you actually played.
+    """Compares what user were supposed to play with what user actually played.
 
-    Uses difflib (like a spell checker for lists) to line the two up, so if you skip a note
+    Uses difflib  so if user skip a note
     it doesn't mark everything after it wrong. Then it sorts mistakes into types:
     chord (missed a note in a chord), octave (right note, wrong C), accidentals (off by
     one half step, so probably forgot a sharp/flat).
@@ -545,7 +545,7 @@ if current_level <= len(LEVELS):
             show_attempt_timer(st.session_state.attempt_start, ATTEMPT_LIMIT)
         st.warning("No audio try again")
     else:
-        # lock in how long this attempt took as soon as the recording finishes
+        # record how long this attempt took as soon as the recording finishes
         attempt_key = (current_level, st.session_state.attempt_num)
         if attempt_key not in st.session_state.attempt_times:
             st.session_state.attempt_times[attempt_key] = round(
