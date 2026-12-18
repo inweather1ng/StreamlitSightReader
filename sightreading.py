@@ -35,7 +35,7 @@ import os
 @st.cache_resource
 def get_verovio_toolkit():
     tk = verovio.toolkit()
-    # Explicitly point Verovio to its bundled Bravura/Leipzig font directory
+    # tell Verovio where its music fonts are so the sheet music draws right
     verovio_dir = os.path.dirname(verovio.__file__)
     data_path = os.path.join(verovio_dir, "data")
     if os.path.exists(data_path):
@@ -44,7 +44,7 @@ def get_verovio_toolkit():
 
 
 def render_sheet_music(puzzle):
-    """Turns the ABC music text into an actual picture of sheet music (SVG) using Verovio."""
+    """Turns the ABC music text into a picture of sheet music using Verovio."""
     tk = get_verovio_toolkit()
     tk.setOptions({"scale": 45, "adjustPageHeight": True, "pageWidth": 1000})
     tk.loadData(puzzle)
@@ -192,6 +192,24 @@ LEVELS = {
 }
 
 
+ATTEMPT_LIMIT = 60  # 60 seconds allowed for each attempt
+
+
+@st.fragment(run_every=1)
+def show_attempt_timer(start_time, limit_seconds):
+    """Shows a live 60-second countdown bar while you record your attempt."""
+    elapsed = time.time() - start_time
+    remaining = max(0, int(limit_seconds - elapsed))
+    progress = max(0.0, min(1.0, remaining / limit_seconds))
+    if remaining == 0:
+        st.error("Time's up! (60s limit reached) — click 'Restart 60s timer' to try again.")
+    elif remaining <= 15:
+        st.warning(f"⏱️ Time left: {remaining}s / {limit_seconds}s")
+    else:
+        st.info(f"⏱️ Time left: {remaining}s / {limit_seconds}s")
+    st.progress(progress)
+
+
 def format_event(event):
     """Makes notes readable, like [60, 64, 67] -> "C4+E4+G4"."""
     return "+".join(librosa.midi_to_note(m) for m in event)
@@ -221,7 +239,7 @@ def extract_played_midi(audio, hold_length=1024, chord_threshold=0.25, expected_
       2. look at the sound right after each hit and see which pitches are in it
       3. a piano note isn't just one pitch, it also rings at higher "overtones"
          (an octave up, an octave + a fifth up, etc). So if you play C4 the mic also hears
-         some C5 and G5. We compare against templates of what a real note sounds like so
+         some C5 and G5. We compare against patterns of what a real note sounds like so
          the overtones don't get counted as extra notes you didn't play
       4. ignore notes that are just still ringing from before
 
@@ -236,7 +254,7 @@ def extract_played_midi(audio, hold_length=1024, chord_threshold=0.25, expected_
     if len(y) == 0:
         return []
 
-    # higher delta/wait helps ignore key release clicks
+    # find where each key gets hit (higher delta/wait helps ignore clicks when letting go of keys)
     onset_frames = librosa.onset.onset_detect(
         y=y,
         sr=sr,
@@ -246,13 +264,14 @@ def extract_played_midi(audio, hold_length=1024, chord_threshold=0.25, expected_
     )
     onset_samples = librosa.frames_to_samples(onset_frames)
 
-    # merge slightly rolled chord strikes together
+    # if fingers don't land at the exact same time on a chord, merge hits within 0.12 sec
     min_cord_gap = int(0.12 * sr)
     merged_onests = []
     for s in onset_samples:
         if not merged_onests or (s - merged_onests[-1]) >= min_cord_gap:
             merged_onests.append(int(s))
 
+    # piano range starting at C2 (MIDI 36) and mapping sound frequencies to each piano key
     base_midi = 36
     n_notes = 60
     n_obs = 84
@@ -278,7 +297,7 @@ def extract_played_midi(audio, hold_length=1024, chord_threshold=0.25, expected_
                 semi[k] = np.max(spec[i_lo:i_hi])
         return semi
 
-    # harmonic templates for different piano/mic brightness
+    # sound patterns for a note + its overtones (+12, +19, +24 half steps) on different pianos/mics
     harm_offsets = [0, 12, 19, 24, 28, 31]
     profiles = [
         [1.0, 0.35, 0.18, 0.08, 0.04, 0.02],
@@ -288,7 +307,7 @@ def extract_played_midi(audio, hold_length=1024, chord_threshold=0.25, expected_
         [0.45, 1.0, 0.35, 0.18, 0.10, 0.05],
     ]
     def note_activations(v, allowed):
-        # only notes in `allowed` get template columns
+        # match the sound against patterns for notes in allowed so overtones don't count as extra notes
         cols, owners = [], []
         for m in allowed:
             for profile in profiles:
@@ -318,8 +337,8 @@ def extract_played_midi(audio, hold_length=1024, chord_threshold=0.25, expected_
         post_v = fft_semitone_energy(seg)
         seg_rms = float(np.sqrt(np.mean(seg ** 2))) if len(seg) > 0 else 0.0
 
-        # onset_detect reports the peak of the attack, which lands ~50ms after the key
-        # actually goes down, so look back far enough to really be before the note
+        # onset_detect triggers a little late (about 0.05 sec after the key actually goes down),
+        # so look 0.07 sec back to check what was ringing before this note
         pre_end = max(0, start - int(0.070 * sr))
         pre_start = max(0, pre_end - int(0.120 * sr))
         pre_v = fft_semitone_energy(y[pre_start:pre_end]) if (pre_end - pre_start) >= int(0.050 * sr) else np.zeros(n_obs)
@@ -349,9 +368,9 @@ def extract_played_midi(audio, hold_length=1024, chord_threshold=0.25, expected_
         # is often the soft pinky, and a note shared with the last chord was already ringing
         expected = set(expected_pitches or [])
 
-        # a note has to have its own fundamental and actually get louder at this onset
-        # (stops a phantom note an octave down from eating the top/middle notes,
-        #  and stops notes still ringing from the last chord)
+        # a note has to actually show up on its own and get louder when the key is hit
+        # (stops a fake note an octave lower from hiding the real chord notes,
+        #  and ignores notes still ringing from the last chord)
         allowed = [
             m for m in range(n_notes)
             if v_norm[m] >= (0.04 if base_midi + m < 55 else 0.08)
@@ -367,7 +386,7 @@ def extract_played_midi(audio, hold_length=1024, chord_threshold=0.25, expected_
             if act_norm[m] >= (0.4 * chord_threshold if base_midi + m in expected else chord_threshold)
         ]
 
-        # filter leftover octaves / fifths
+        # drop any leftover octave (+12) or fifth (+19) overtones
         canidates.sort(key=lambda x: x[1])
         kept = []
         for amp, m in canidates:
@@ -482,6 +501,9 @@ if "diag_step" not in st.session_state:
     st.session_state.diag_step = 1
     st.session_state.diag_results = {}
     st.session_state.final_level = 0
+    st.session_state.attempt_start = time.time()
+    st.session_state.attempt_num = 1
+    st.session_state.attempt_times = {}
     st.session_state.selected_exercises = {
         1: random.randint(0, 3),
         2: random.randint(0, 3),
@@ -489,28 +511,63 @@ if "diag_step" not in st.session_state:
         4: random.randint(0, 3),
     }
 
+# safety defaults in case an older session is already open
+if "attempt_start" not in st.session_state:
+    st.session_state.attempt_start = time.time()
+if "attempt_num" not in st.session_state:
+    st.session_state.attempt_num = 1
+if "attempt_times" not in st.session_state:
+    st.session_state.attempt_times = {}
+
 current_level = st.session_state.diag_step
 
 if current_level <= len(LEVELS):
     exercise = LEVELS[current_level]["exercises"][st.session_state.selected_exercises[current_level]]
     st.header(f"For this exercise {LEVELS[current_level]['title']}")
     st.caption(LEVELS[current_level]["description"])
+
+    # give the user a button to restart the 60-second timer for a fresh try
+    timer_col, btn_col = st.columns([3, 1])
+    with btn_col:
+        if st.button("Restart 60s timer"):
+            st.session_state.attempt_start = time.time()
+            st.session_state.attempt_num += 1
+            st.rerun()
+
     st.iframe(render_sheet_music(exercise), width=500, height=300, )
-    timer_key = f"timer_done_{current_level}_{st.session_state.selected_exercises[current_level]}"
-    if timer_key not in st.session_state:
-        st.session_state[timer_key]=False
-    if not st.session_state[timer_key]:
-      st.button
-    audio_inp = st.audio_input("Start recording here", key=f"recording_{current_level}")
+    audio_inp = st.audio_input(
+        "Start recording here",
+        key=f"recording_{current_level}_{st.session_state.attempt_num}",
+    )
 
     if not audio_inp:
+        with timer_col:
+            show_attempt_timer(st.session_state.attempt_start, ATTEMPT_LIMIT)
         st.warning("No audio try again")
     else:
+        # lock in how long this attempt took as soon as the recording finishes
+        attempt_key = (current_level, st.session_state.attempt_num)
+        if attempt_key not in st.session_state.attempt_times:
+            st.session_state.attempt_times[attempt_key] = round(
+                time.time() - st.session_state.attempt_start, 1
+            )
+        elapsed = st.session_state.attempt_times[attempt_key]
+        timed_out = elapsed > ATTEMPT_LIMIT
+
+        with timer_col:
+            if timed_out:
+                st.error(f"⏱️ Time's up! Took {elapsed}s (limit is {ATTEMPT_LIMIT}s). Click 'Restart 60s timer' to retry.")
+            else:
+                st.success(f"⏱️ Attempt finished in {elapsed}s / {ATTEMPT_LIMIT}s")
+
         expected_midi = get_expected(exercise)
         expected_pitches = {p for event in expected_midi for p in event}
         extracted = extract_played_midi(audio_inp, hold_length, chord_threshold, expected_pitches)
         scoredict = diagnose_performance(expected_midi, extracted)
+        scoredict["elapsed"] = elapsed
+        scoredict["timed_out"] = timed_out
         st.session_state.diag_results[current_level] = scoredict
+
         with st.expander("🔍 Debug: Expected vs. Detected Notes"):
             st.write(f"**Expected ({len(expected_midi)} events):** " + " | ".join(format_event(e) for e in expected_midi))
             st.write(f"**Detected ({len(extracted)} events):** " + " | ".join(format_event(e) for e in extracted))
@@ -521,10 +578,12 @@ if current_level <= len(LEVELS):
                 mime="audio/wav",
             )
 
-        if scoredict["accuracy"] == 100:
+        if scoredict["accuracy"] == 100 and not timed_out:
             st.success("great job, You aced it. Ready for next level!")
-        elif scoredict["accuracy"] >= 80:
+        elif scoredict["accuracy"] >= 80 and not timed_out:
             st.info(f"You are almost there, {scoredict['accuracy']} percent ")
+        elif timed_out:
+            st.warning(f"You got {scoredict['accuracy']}%, but went over the 60-second limit. Restart the timer to try again!")
         elif scoredict["accuracy"] >= 50:
             st.warning("You need to work on your sight reading for this level")
         else:
@@ -536,14 +595,19 @@ if current_level <= len(LEVELS):
             mistakes_joined = "\n".join(scoredict["mistakes"])
             st.info(f"Mistakes were: {mistakes_joined}")
 
-        if scoredict["accuracy"] >= 80:
+        if scoredict["accuracy"] >= 80 and not timed_out:
             if st.button(label="advance to next level"):
                 st.session_state.final_level = current_level
                 st.session_state.diag_step += 1
+                st.session_state.attempt_start = time.time()
+                st.session_state.attempt_num = 1
                 st.rerun()
         else:
             st.session_state.final_level = current_level - 1 if current_level > 1 else 0
-            st.warning(f"Diagnostic test stopped at level {current_level}. ")
+            if timed_out:
+                st.warning(f"Diagnostic test paused at level {current_level} because time ran out.")
+            else:
+                st.warning(f"Diagnostic test stopped at level {current_level}. ")
             if st.button("You have finished the test. Click here to view results"):
                 st.session_state.diag_step = len(LEVELS) + 1
                 st.rerun()
@@ -566,6 +630,9 @@ else:
         st.session_state.diag_step = 1
         st.session_state.final_level = 0
         st.session_state.diag_results = {}
+        st.session_state.attempt_start = time.time()
+        st.session_state.attempt_num = 1
+        st.session_state.attempt_times = {}
         st.session_state.selected_exercises = {
             1: random.randint(0, 3),
             2: random.randint(0, 3),
@@ -576,6 +643,7 @@ else:
     if st.button("view report"):
         for lvl,dict in st.session_state.diag_results.items():
             st.subheader(f"Level {lvl}")
-            st.info(f"accuracy: {dict['accuracy']}")
+            time_note = f" | Time: {dict['elapsed']}s / {ATTEMPT_LIMIT}s" if "elapsed" in dict else ""
+            st.info(f"accuracy: {dict['accuracy']}{time_note}")
             st.write((addlines([f"Chords Missed: {dict['problems']['chord']}",f"Octaves missed: {dict['problems']['octave']}",f"Notes and Accidentals: {dict['problems']['accidentals']}"])))
         
